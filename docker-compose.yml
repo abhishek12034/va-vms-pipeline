@@ -1,0 +1,12 @@
+services:
+  pipeline:
+    build: .
+    container_name: va_vms_pipeline
+    restart: always
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - ./.env:/app/.env
+      - ./data:/app/data
+      - ./logs:/app/logs
