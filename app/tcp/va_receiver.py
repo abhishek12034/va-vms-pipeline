@@ -219,12 +219,15 @@ class VADataReceiver(Thread):
             info_json = struct_to_dict(info)
             extra_json = struct_to_dict(extra)
 
+            # --- Generate Unique Instance ID ---
+            # Numeric format based on timestamp and channel, suitable for BigInteger.
+            unique_instance_id = (int(time.time() * 1000) * 1000) + (event.channelID % 1000)
+
             # --- Validation: Critical Fields Check ---
             is_corrupted = 0
             mandatory_fields = {
                 "vas_id": event.vasID,
                 "channel_id": event.channelID,
-                "event_id": event.eventID,
                 "start_timestamp": event.stTimeStamp
             }
             
@@ -244,7 +247,7 @@ class VADataReceiver(Thread):
                 zone_ids=zone_ids_str,
                 clip_size=event.clipSize,
                 clip_name=event.clipName,
-                instance_id=event.instanceId,
+                instance_id=unique_instance_id,
                 start_timestamp=event.stTimeStamp,
                 end_timestamp=event.endTimeStamp,
                 event_priority=event.eventPriority,

@@ -17,16 +17,22 @@ logger = logging.getLogger("VMS_Server")
 class VMSTCPServer(Thread):
     """
     Background thread that acts as a TCP Server for VMS clients.
-    It listens on a port and pushes events from the DB to all connected clients.
+
+    Architecture: Fire-and-Forget + Async ACK
+    -------------------------------------------
+    - Sender loop:  Query DB → send to clients → mark sent_status=1 → move on
+    - ACK listener: One thread per client, reads ACKs, looks up instance_id
+                    in DB, deletes event + image on SUCCESS
+    - No in-memory state — everything tracked via DB sent_status column
     """
     def __init__(self, host: str, port: int, poll_interval: float = 1.0):
         super().__init__()
         self.host = host
         self.port = port
-        self.poll_interval = poll_interval # How often to check for new data
+        self.poll_interval = poll_interval
         self.stop_event = Event()
-        self.clients = [] # List of connected VMS client sockets
-        self.clients_lock = threading.Lock() # Thread safety for client list
+        self.clients = []  # List of (socket, addr) tuples
+        self.clients_lock = threading.Lock()
         self.server_socket = None
 
     def pack_event(self, event_db: VAEvent):
@@ -41,7 +47,7 @@ class VMSTCPServer(Thread):
             mandatory_fields = {
                 "vas_id": event_db.vas_id,
                 "channel_id": event_db.channel_id,
-                "event_id": event_db.event_id,
+                "instance_id": event_db.instance_id,
                 "start_timestamp": event_db.start_timestamp
             }
             
@@ -55,7 +61,7 @@ class VMSTCPServer(Thread):
             event_output._vasID = event_db.vas_id.encode('utf-8')[:32]
             event_output.channelID = event_db.channel_id
             event_output.appID = event_db.app_id or 0
-            event_output.eventID = event_db.event_id
+            event_output.eventID = 0 # Unique ID is now a string in eventAction
             event_output.numZones = event_db.num_zones or 0
             if event_db.zone_ids:
                 zones = [int(z) for z in event_db.zone_ids.split(",")[:16]]
@@ -69,7 +75,10 @@ class VMSTCPServer(Thread):
             event_output.eventPriority = event_db.event_priority or 0
             event_output._objectInfo = (event_db.object_info or "").encode('utf-8')[:32]
             event_output._eventMsg = (event_db.event_msg or "").encode('utf-8')[:32]
-            event_output._eventAction = (event_db.event_action or "").encode('utf-8')[:256]
+            # Embed unique instance_id into eventAction for ACK tracking.
+            tracking_uid = str(event_db.instance_id)
+            action_str = f"UID:{tracking_uid}|{event_db.event_action or ''}"
+            event_output._eventAction = action_str.encode('utf-8')[:256]
             event_output.resultFlag = event_db.result_flag or 0
             event_output.objectProperty1 = event_db.object_property_1 or 0
             event_output.objectProperty2 = event_db.object_property_2 or 0
@@ -138,9 +147,14 @@ class VMSTCPServer(Thread):
             logger.error(f"Packing error for event {event_db.id}: {e}")
             return None
 
+    # =========================================================================
+    #  CONNECTION MANAGEMENT
+    # =========================================================================
+
     def handle_vms_connections(self):
         """
-        Thread task: Constantly waits for VMS clients to connect.
+        Thread: Accepts incoming VMS client connections.
+        For each new client, spawns a dedicated ACK listener thread.
         """
         self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -156,103 +170,267 @@ class VMSTCPServer(Thread):
         while not self.stop_event.is_set():
             try:
                 client_sock, addr = self.server_socket.accept()
-                logger.info(f"Connection from VMS at {addr}")
-                client_sock.settimeout(5.0)
+                logger.info(f"[CONN] New VMS client connected from {addr}")
+
+                # Enable TCP Keepalive
+                client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10)
+                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+
                 with self.clients_lock:
-                    self.clients.append(client_sock)
-                    logger.info(f"Total VMS clients connected: {len(self.clients)}")
+                    self.clients.append((client_sock, addr))
+                    logger.info(f"[CONN] Total VMS clients: {len(self.clients)}")
+
+                # Spawn a dedicated ACK listener thread for this client
+                threading.Thread(
+                    target=self._ack_listener_worker,
+                    args=(client_sock, addr),
+                    daemon=True
+                ).start()
+
             except socket.timeout:
                 continue
             except Exception as e:
                 if not self.stop_event.is_set():
-                    logger.error(f"Accept error: {e}")
+                    logger.error(f"[CONN] Accept error: {e}")
+
+    def _remove_client(self, client_sock, client_addr):
+        """Remove a disconnected client from the client list."""
+        with self.clients_lock:
+            if (client_sock, client_addr) in self.clients:
+                self.clients.remove((client_sock, client_addr))
+                logger.info(f"[CONN] Removed client {client_addr}. Remaining: {len(self.clients)}")
+        try:
+            client_sock.close()
+        except Exception:
+            pass
+
+    # =========================================================================
+    #  ACK LISTENER (one thread per client)
+    # =========================================================================
+
+    def _ack_listener_worker(self, client_sock, client_addr):
+        """
+        Dedicated thread per client: Continuously reads ACKs from the VMS client.
+        When an ACK arrives, looks up the instance_id in DB and deletes the event.
+        
+        ACK Format: "ACK:SUCCESS:<instance_id>" or "ACK:FAIL:<instance_id>"
+        Multiple ACKs may arrive concatenated in a single recv().
+        """
+        logger.info(f"[ACK-LISTENER] Started for {client_addr}")
+        buffer = ""
+
+        while not self.stop_event.is_set():
+            try:
+                client_sock.settimeout(2.0)
+                raw_bytes = client_sock.recv(4096)
+
+                if not raw_bytes:
+                    # Client disconnected (recv returns empty bytes)
+                    logger.warning(f"[ACK-LISTENER] Client {client_addr} disconnected (empty recv).")
+                    break
+
+                decoded = raw_bytes.decode('utf-8', 'ignore')
+                buffer += decoded
+                logger.debug(f"[ACK-LISTENER] Raw from {client_addr}: {raw_bytes!r} ({len(raw_bytes)} bytes)")
+
+                # Parse all complete ACK messages from the buffer
+                # Each ACK looks like: "ACK:SUCCESS:123456" or "ACK:FAIL:123456"
+                # They may arrive concatenated: "ACK:SUCCESS:111ACK:SUCCESS:222"
+                parts = buffer.split("ACK:")
+
+                # First element is anything before the first "ACK:" (usually empty string)
+                # Keep the last part in buffer if it might be incomplete
+                buffer = ""
+
+                for i, part in enumerate(parts):
+                    part = part.strip()
+                    if not part:
+                        continue
+
+                    # Parse "STATUS:UID"
+                    tokens = part.split(":")
+                    if len(tokens) >= 2:
+                        status = tokens[0]   # SUCCESS or FAIL
+                        ack_uid = tokens[1]  # instance_id as string
+
+                        logger.info(f"[ACK-LISTENER] Received ACK:{status}:{ack_uid} from {client_addr}")
+
+                        if status == "SUCCESS":
+                            self._handle_ack_success(ack_uid, client_addr)
+                        elif status == "FAIL":
+                            logger.warning(f"[ACK-LISTENER] ❌ FAIL for UID {ack_uid} from {client_addr}. Event stays in DB for retry.")
+                        else:
+                            logger.warning(f"[ACK-LISTENER] Unknown status '{status}' for UID {ack_uid} from {client_addr}")
+                    else:
+                        # Potentially incomplete — buffer it for next recv
+                        buffer = "ACK:" + part
+                        logger.debug(f"[ACK-LISTENER] Incomplete ACK fragment buffered: '{buffer}'")
+
+            except socket.timeout:
+                # No data right now — normal, just loop back
+                continue
+            except ConnectionResetError:
+                logger.warning(f"[ACK-LISTENER] Connection reset by {client_addr}")
+                break
+            except Exception as e:
+                logger.error(f"[ACK-LISTENER] Error reading from {client_addr}: {e}")
+                break
+
+        # Client is gone — clean up
+        self._remove_client(client_sock, client_addr)
+        logger.info(f"[ACK-LISTENER] Stopped for {client_addr}")
+
+    def _handle_ack_success(self, ack_uid, client_addr):
+        """
+        Looks up the event by instance_id in DB.
+        If found → delete image file + delete DB record.
+        No in-memory state needed.
+        """
+        db = SessionLocal()
+        try:
+            event = db.query(VAEvent).filter(
+                VAEvent.instance_id == int(ack_uid)
+            ).first()
+
+            if event:
+                # Delete image file
+                if event.image_path:
+                    abs_path = os.path.abspath(event.image_path)
+                    if os.path.exists(abs_path):
+                        try:
+                            os.remove(abs_path)
+                            logger.debug(f"[ACK-CLEANUP] Image deleted: {abs_path}")
+                        except Exception as e:
+                            logger.error(f"[ACK-CLEANUP] Failed to delete image {abs_path}: {e}")
+
+                event_id = event.id
+                db.delete(event)
+                db.commit()
+                logger.info(f"[ACK] ✅ Event DB#{event_id} (UID: {ack_uid}) ACKed by {client_addr} → deleted from DB")
+            else:
+                logger.debug(f"[ACK] UID {ack_uid} not found in DB (already deleted or unknown). From {client_addr}")
+
+        except Exception as e:
+            logger.error(f"[ACK] DB error processing ACK for UID {ack_uid}: {e}")
+            db.rollback()
+        finally:
+            db.close()
+
+    # =========================================================================
+    #  SENDER (fire-and-forget)
+    # =========================================================================
 
     def run(self):
         """
-        Main worker: Fetches data from DB and pushes to connected clients.
+        Fire-and-Forget Sender:
+        - Queries DB for unsent events (sent_status=0)
+        - Sends to all connected VMS clients
+        - Marks sent_status=1 in DB
+        - Does NOT wait for ACK (handled by _ack_listener_worker threads)
         """
-        # Start the listener thread in background
-        threading.Thread(target=self.handle_vms_connections, daemon=True).start()
+        # Start connection acceptor thread
+        threading.Thread(
+            target=self.handle_vms_connections,
+            daemon=True
+        ).start()
+
+        BATCH_SIZE = 50
+        THROTTLE_SLEEP = 0.05
 
         while not self.stop_event.is_set():
-            # Only proceed if we have at least one client connected
+
+            # If no clients → wait
             with self.clients_lock:
                 if not self.clients:
                     self.stop_event.wait(self.poll_interval)
                     continue
 
             db = SessionLocal()
-            processed_any = False
+
             try:
-                # --- Query Strategy: One-by-one, Oldest First, Skipping Corrupted ---
-                event_db = db.query(VAEvent).filter(VAEvent.is_corrupted == 0).order_by(VAEvent.id.asc()).first()
-                
-                if event_db:
+                # Only fetch PENDING events (sent_status=0), skip corrupted
+                events = (
+                    db.query(VAEvent)
+                    .filter(VAEvent.sent_status == 0, VAEvent.is_corrupted == 0)
+                    .order_by(VAEvent.id.asc())
+                    .limit(BATCH_SIZE)
+                    .all()
+                )
+
+                if not events:
+                    db.close()
+                    self.stop_event.wait(self.poll_interval)
+                    continue
+
+                for event_db in events:
+
                     packet = self.pack_event(event_db)
+
                     if not packet:
-                        # Validation failed in pack_event
                         event_db.is_corrupted = 1
-                        db.commit()
-                        processed_any = True # Continue loop immediately
-                    else:
-                        delivered = False
-                        # Push packet to all currently connected clients
-                        with self.clients_lock:
-                            if self.clients:
-                                dead_clients = []
-                                for client in self.clients:
-                                    try:
-                                        client.sendall(packet)
-                                        delivered = True
-                                    except Exception as e:
-                                        logger.warning(f"VMS client send error: {e}")
-                                        dead_clients.append(client)
-                                
-                                for client in dead_clients:
-                                    if client in self.clients:
-                                        self.clients.remove(client)
-                                        logger.info(f"Removed dead VMS client. Remaining: {len(self.clients)}")
-                        
-                        if delivered:
-                            # Deletion on Successful Delivery
-                            if event_db.image_path and os.path.exists(event_db.image_path):
-                                try:
-                                    os.remove(event_db.image_path)
-                                except Exception as e:
-                                    logger.error(f"Error deleting image {event_db.image_path}: {e}")
-                            
-                            db.delete(event_db)
-                            db.commit()
-                            logger.info(f"Delivered and removed oldest event {event_db.id} | VAS: {event_db.vas_id} | Channel: {event_db.channel_id} | App: {event_db.app_id}")
-                            processed_any = True
-                        else:
-                            # We have clients but send failed, don't delete, try again later
-                            logger.warning(f"Failed to deliver event {event_db.id} to any client. Keeping in DB.")
-                            pass
-                else:
-                    # No events in DB to process
-                    pass
+                        logger.warning(f"[SEND] Event {event_db.id} marked corrupted (pack failed).")
+                        continue
+
+                    unique_id = str(event_db.instance_id)
+                    sent_to_any = False
+
+                    # Fire-and-forget: send to all connected clients, don't wait for ACK
+                    with self.clients_lock:
+                        dead_clients = []
+
+                        for client_sock, client_addr in self.clients:
+                            try:
+                                logger.info(f"[SEND] Event {event_db.id} (UID: {unique_id}) -> {client_addr} | {len(packet)} bytes")
+                                client_sock.sendall(packet)
+                                sent_to_any = True
+                            except Exception as e:
+                                logger.warning(f"[SEND] 💀 Failed to send to {client_addr}: {e}")
+                                dead_clients.append((client_sock, client_addr))
+
+                        for dead in dead_clients:
+                            if dead in self.clients:
+                                self.clients.remove(dead)
+                                logger.info(f"[CONN] Removed dead client {dead[1]}. Remaining: {len(self.clients)}")
+
+                    # Mark as SENT in DB — ACK listener will handle deletion later
+                    if sent_to_any:
+                        event_db.sent_status = 1
+                        event_db.sent_at = datetime.datetime.utcnow()
+                        logger.debug(f"[SEND] Event {event_db.id} (UID: {unique_id}) marked as SENT.")
+
+                    # Small throttle per event to avoid flooding
+                    time.sleep(0.005)
+
+                # Single commit per batch
+                db.commit()
+                logger.debug(f"[SEND] Batch of {len(events)} events sent and committed.")
+
+                time.sleep(THROTTLE_SLEEP)
 
             except Exception as e:
-                logger.error(f"VMS Forwarding Error: {e}")
+                logger.error(f"[SEND] Forwarding Error: {e}")
                 db.rollback()
+
             finally:
                 db.close()
-            
-            # Only wait if we didn't process an event (to handle backlogs fast)
-            if not processed_any:
-                self.stop_event.wait(self.poll_interval)
+
+    # =========================================================================
+    #  SHUTDOWN
+    # =========================================================================
 
     def stop(self):
         """Clean shutdown of server and all client sockets."""
+        logger.info("[SHUTDOWN] Stopping VMS TCP Server...")
         self.stop_event.set()
         if self.server_socket:
             self.server_socket.close()
         with self.clients_lock:
-            for client in self.clients:
+            for client_sock, client_addr in self.clients:
                 try:
-                    client.close()
-                except:
+                    client_sock.close()
+                except Exception:
                     pass
             self.clients.clear()
-        logger.info("VMS TCP Server stopped.")
+        logger.info("[SHUTDOWN] VMS TCP Server stopped.")

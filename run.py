@@ -14,7 +14,7 @@ if __name__ == "__main__":
     # port 8000 -> The web port where the API and health checks will be reachable.
     # reload=True -> Automatically restarts the server when code changes (great for development).
     API_HOST = os.getenv("API_HOST", "0.0.0.0")
-    API_PORT = int(os.getenv("API_PORT", 8000))
+    API_PORT = int(os.getenv("API_PORT", 8088))
     RELOAD = os.getenv("API_RELOAD", "True").lower() == "true"
 
     uvicorn.run(
