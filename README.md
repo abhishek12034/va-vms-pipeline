@@ -1,95 +1,84 @@
 # VA-VMS Pipeline Service
 
-A high-performance, resilient FastAPI service designed to act as a bridge between **Video Analytics (VA)** servers and **Video Management Systems (VMS)**. The service receives binary event data over TCP, processes it (including image bounding box overlays), stores it in a SQLite database, and serves it to VMS clients via another TCP interface.
+A high-performance, resilient FastAPI service that acts as a secure bridge between **Video Analytics (VA)** servers and **Video Management Systems (VMS)**. 
+
+The service ingests binary event data over TCP, persists metadata and images, and delivers them to VMS clients using a robust asynchronous acknowledgment protocol.
 
 ---
 
-## 🚀 Key Features
-
-*   **Self-Healing TCP Receiver**: Background thread that connects to VA servers and automatically reconnects if the connection drops.
-*   **Binary Protocol Parsing**: Utilizes `ctypes` mappings to handle complex C-style binary structures (Big-Endian) with high efficiency.
-*   **In-Memory Image Processing**: 
-    *   Decodes incoming JPEG stream.
-    *   Draws bounding boxes based on event coordinates.
-    *   Encodes back to JPEG for storage.
-*   **BLOB Database Storage**: Stores images directly in SQLite as binary data, eliminating the need for complex file system management.
-*   **VMS TCP Server**: Acts as a server that VMS clients can connect to. It pushes the latest events and any pending/failed backlog automatically.
-*   **REST API**: Provides HTTP endpoints for health monitoring and historical event retrieval.
+## 📖 Documentation
+- **Detailed Architecture**: See [ARCHITECTURE.md](./ARCHITECTURE.md) for data flow, protocol specifications, and resilience logic.
+- **API Reference**: Interactive Swagger docs are available at `/docs` when the service is running.
 
 ---
 
-## 📂 Project Structure
+## 🚀 Core Capabilities
+
+*   **Self-Healing Ingestion**: Background `VADataReceiver` thread with automatic reconnection logic (5s intervals).
+*   **Asynchronous Delivery**: `VMSTCPServer` supports multiple concurrent VMS clients using a "Fire-and-Forget + Async ACK" model.
+*   **Optimized Persistence**: 
+    *   **Metadata**: SQLite with Write-Ahead Logging (WAL) for high-concurrency performance.
+    *   **Images**: Saved directly to disk as `.jpg` files for efficient filesystem-level handling.
+*   **Protocol Precision**: Uses `ctypes` for zero-overhead parsing of complex C-style binary structures.
+*   **Transactional Safety**: Database-backed event tracking ensures zero data loss even during VMS disconnects or system restarts.
+
+---
+
+## 📁 Project Structure
 
 ```text
 va_to_vms_pipeline/
 ├── app/
-│   ├── db/
-│   │   └── database.py      # SQLAlchemy models & SQLite configuration
-│   ├── schemas/
-│   │   └── events.py        # Pydantic schemas for API validation
-│   ├── tcp/
-│   │   ├── structs.py       # C-style binary protocol definitions
-│   │   ├── va_receiver.py   # Receiver logic (Connects to VA)
-│   │   └── vms_server.py    # Server logic (Listens for VMS)
-│   └── main.py              # FastAPI app & Lifecycle management
-├── run.py                   # Application entry point
-├── requirements.txt         # Project dependencies
-└── va_vms_events.db         # Auto-generated SQLite database
+│   ├── db/          # SQLAlchemy models & SQLite WAL config
+│   ├── schemas/     # Pydantic models for API and internal validation
+│   ├── tcp/         # Core Protocol Logic (Receiver, Server, Structs)
+│   └── utils/       # Logging & initialization helpers
+├── events/          # Local storage for event images (auto-created)
+├── logs/            # Centralized application logs
+├── Dockerfile       # Containerization support
+├── docker-compose.yml
+├── run.py           # Application entry point
+└── requirements.txt # Dependencies
 ```
 
 ---
 
-## 🛠️ Getting Started
+## 🛠️ Quick Start
 
-### 1. Prerequisites
-*   Python 3.8+
-*   `pip` (Python package manager)
-
-### 2. Installation
+### 1. Installation
 ```bash
-# Clone or navigate to the project directory
-cd /path/to/va_to_vms_pipeline
-
-# Install required packages
+# Install dependencies
 pip install -r requirements.txt
 ```
 
-### 3. Configuration
-The application uses environment variables for configuration. You can set them in your terminal or a `.env` file:
+### 2. Configuration
+Create a `.env` file in the root directory:
+```env
+VA_HOST=192.168.1.100  # IP of your Video Analytics server
+VA_PORT=11000          # Port of the VA server
+VMS_PORT=12000         # Port to listen for VMS clients
+SAVE_DIR=events        # Folder to store images
+```
 
-| Variable | Default Value | Description |
-| :--- | :--- | :--- |
-| `VA_HOST` | `172.16.1.140` | IP of the Video Analytics server. |
-| `VA_PORT` | `11000` | TCP port of the VA server. |
-| `VMS_HOST` | `0.0.0.0` | Bind IP for the VMS TCP Server. |
-| `VMS_PORT` | `12000` | Port where VMS clients should connect. |
-
-### 4. Running the Service
+### 3. Execution
 ```bash
 python3 run.py
 ```
 
 ---
 
-## 🔗 API Documentation
+## 🛡️ Reliability & Maintenance
 
-Once the service is running, you can access the interactive Swagger documentation at:
-**`http://localhost:8000/docs`**
-
-### Key Endpoints:
-*   `GET /health`: Check connection status of background threads.
-*   `GET /events`: Retrieve a list of stored events (paged).
-*   `GET /events/{id}`: Detailed information about a specific event.
+*   **Persistence**: Events are stored in the DB with `sent_status=0`. They are only deleted after a successful `ACK` is received from a VMS client.
+*   **Monitoring**: Use the `/health` endpoint to monitor the status of background threads and connected VMS clients.
+*   **Logs**: Rotational file logging is implemented in the `logs/` directory for long-term troubleshooting.
 
 ---
 
-## 🛡️ Resilience & Error Handling
+## 🐳 Docker Deployment
 
-*   **Failure Recovery**: If the VA server is offline, the `VADataReceiver` enters a retry loop (every 5 seconds) without crashing the main API.
-*   **Backlog Management**: The `VMSTCPServer` tracks `sent_status`. If a VMS client disconnects mid-transmission, the event remains marked as "Pending" or "Failed" and will be re-sent once a connection is re-established.
-*   **Thread Safety**: Uses locks and events to ensure binary buffers and database sessions are handled safely across background threads.
-
----
-
-## 📝 License
-This project is developed for specialized Video Analytics integration.
+The service is fully containerized for easy deployment:
+```bash
+docker-compose up -d --build
+```
+The container persists the database and events directory to the host for data durability.

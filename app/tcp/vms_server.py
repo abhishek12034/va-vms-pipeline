@@ -290,8 +290,9 @@ class VMSTCPServer(Thread):
         """
         db = SessionLocal()
         try:
+            clean_uid = ack_uid.replace("\x00", "").strip()
             event = db.query(VAEvent).filter(
-                VAEvent.instance_id == int(ack_uid)
+                VAEvent.instance_id == int(clean_uid)
             ).first()
 
             if event:
@@ -336,7 +337,7 @@ class VMSTCPServer(Thread):
             daemon=True
         ).start()
 
-        BATCH_SIZE = 50
+        BATCH_SIZE = 1
         THROTTLE_SLEEP = 0.05
 
         while not self.stop_event.is_set():
