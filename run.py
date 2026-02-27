@@ -10,12 +10,16 @@ if __name__ == "__main__":
     # --- Step 2: Launch Application ---
     # We use Uvicorn to run our FastAPI application.
     # "app.main:app" -> Look in folder 'app', file 'main.py', for an object named 'app'.
-    # host 0.0.0.0 -> Makes the service accessible from other devices in the network.
-    # port 8000 -> The web port where the API and health checks will be reachable.
-    # reload=True -> Automatically restarts the server when code changes (great for development).
-    API_HOST = os.getenv("API_HOST", "0.0.0.0")
-    API_PORT = int(os.getenv("API_PORT", 8088))
-    RELOAD = os.getenv("API_RELOAD", "True").lower() == "true"
+    # host -> Mandatory: No default like 0.0.0.0
+    # port -> Mandatory: No default like 8088
+    API_HOST = os.environ.get("API_HOST")
+    API_PORT_RAW = os.environ.get("API_PORT")
+    
+    if not API_HOST or not API_PORT_RAW:
+        raise RuntimeError("CRITICAL ERROR: API_HOST and API_PORT must be set in environment variables.")
+        
+    API_PORT = int(API_PORT_RAW)
+    RELOAD = os.getenv("API_RELOAD", "False").lower() == "true"
 
     uvicorn.run(
         "app.main:app", 

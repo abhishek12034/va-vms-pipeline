@@ -29,19 +29,23 @@ def get_env_var(name, default=None, required=True):
 # --- Configuration & Services ---
 try:
     # VA Server details (where we RECEIVE data from).
-    VA_HOST = get_env_var("VA_HOST")  # Mandatory: No default like 172.16.1.140
-    VA_PORT = int(get_env_var("VA_PORT", "11000"))
+    VA_HOST = get_env_var("VA_HOST")
+    VA_PORT = int(get_env_var("VA_PORT"))
 
-    # VMS Server details (where we LISTEN for VMS requests).
-    VMS_HOST = get_env_var("VMS_HOST", "0.0.0.0") # Listening address
-    VMS_PORT = int(get_env_var("VMS_PORT", "12000"))
-    
-    # Storage Directory
-    SAVE_DIR = get_env_var("SAVE_DIR", "events")
+    # VMS Performance parameters
+    VMS_BATCH_SIZE = int(get_env_var("VMS_BATCH_SIZE"))
+    VMS_THROTTLE_SLEEP = float(get_env_var("VMS_THROTTLE_SLEEP"))
+    VMS_POLL_INTERVAL = float(get_env_var("VMS_POLL_INTERVAL"))
 
     # Initialize the two background engines:
     receiver = VADataReceiver(host=VA_HOST, port=VA_PORT, save_dir=SAVE_DIR)
-    vms_server = VMSTCPServer(host=VMS_HOST, port=VMS_PORT)
+    vms_server = VMSTCPServer(
+        host=VMS_HOST, 
+        port=VMS_PORT, 
+        batch_size=VMS_BATCH_SIZE, 
+        throttle_sleep=VMS_THROTTLE_SLEEP, 
+        poll_interval=VMS_POLL_INTERVAL
+    )
 except Exception as e:
     logger.critical(f"Failed to initialize configuration: {e}")
     raise

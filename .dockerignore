@@ -10,3 +10,7 @@ logs/
 .git/
 .vscode/
 .idea/
+ARCHITECTURE.md
+ARCHITECTURE.docx
+README.md
+vms_client_dummy.py

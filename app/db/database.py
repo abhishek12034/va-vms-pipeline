@@ -8,8 +8,10 @@ import logging
 logger = logging.getLogger("DB")
 
 # --- Database Location ---
-# Default to SQLite local file, but can be overridden via DATABASE_URL env var.
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./va_vms_events.db")
+# Default to SQLite local file, but must be provided via DATABASE_URL env var.
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("CRITICAL CONFIG ERROR: Environment variable 'DATABASE_URL' is missing.")
 
 # Base class for our database models
 Base = declarative_base()
@@ -34,7 +36,7 @@ class VAEvent(Base):
     clip_size = Column(Integer)              # Video clip size in bytes
     clip_name = Column(String)               # Name of the video clip
     instance_id = Column(BigInteger)         # Unique tracking instance
-    start_timestamp = Column(BigInteger)     # Event start time
+    start_timestamp = Column(BigInteger, index=True)     # Event start time
     end_timestamp = Column(BigInteger)       # Event end time
     event_priority = Column(Integer)         # Severity level
     object_info = Column(String)             # OCR text (like License Plate)

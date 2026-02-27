@@ -25,10 +25,12 @@ class VMSTCPServer(Thread):
                     in DB, deletes event + image on SUCCESS
     - No in-memory state — everything tracked via DB sent_status column
     """
-    def __init__(self, host: str, port: int, poll_interval: float = 1.0):
+    def __init__(self, host: str, port: int, batch_size: int, throttle_sleep: float, poll_interval: float):
         super().__init__()
         self.host = host
         self.port = port
+        self.batch_size = batch_size
+        self.throttle_sleep = throttle_sleep
         self.poll_interval = poll_interval
         self.stop_event = Event()
         self.clients = []  # List of (socket, addr) tuples
@@ -337,9 +339,6 @@ class VMSTCPServer(Thread):
             daemon=True
         ).start()
 
-        BATCH_SIZE = 1
-        THROTTLE_SLEEP = 0.05
-
         while not self.stop_event.is_set():
 
             # If no clients → wait
@@ -351,12 +350,13 @@ class VMSTCPServer(Thread):
             db = SessionLocal()
 
             try:
-                # Only fetch PENDING events (sent_status=0), skip corrupted
+                # Hybrid Ordering: Use start_timestamp as primary sort, id as tie-breaker
+                # This ensures chronologically perfect delivery even if arrives out of sync
                 events = (
                     db.query(VAEvent)
                     .filter(VAEvent.sent_status == 0, VAEvent.is_corrupted == 0)
-                    .order_by(VAEvent.id.asc())
-                    .limit(BATCH_SIZE)
+                    .order_by(VAEvent.start_timestamp.asc(), VAEvent.id.asc())
+                    .limit(self.batch_size)
                     .all()
                 )
 
@@ -408,7 +408,7 @@ class VMSTCPServer(Thread):
                 db.commit()
                 logger.debug(f"[SEND] Batch of {len(events)} events sent and committed.")
 
-                time.sleep(THROTTLE_SLEEP)
+                time.sleep(self.throttle_sleep)
 
             except Exception as e:
                 logger.error(f"[SEND] Forwarding Error: {e}")

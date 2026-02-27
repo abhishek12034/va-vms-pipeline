@@ -24,9 +24,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy the rest of the application code
 COPY . .
 
-# Create directories for persistent data
-RUN mkdir -p logs events
-
 # Expose the API port and the VMS TCP port
 EXPOSE 8000 12000
 
