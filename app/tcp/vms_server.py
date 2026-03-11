@@ -262,7 +262,7 @@ class VMSTCPServer(Thread):
                         if status == "SUCCESS":
                             self._handle_ack_success(ack_uid, client_addr)
                         elif status == "FAIL":
-                            logger.warning(f"[ACK-LISTENER] ❌ FAIL for UID {ack_uid} from {client_addr}. Event stays in DB for retry.")
+                            self._handle_ack_fail(ack_uid, client_addr)
                         else:
                             logger.warning(f"[ACK-LISTENER] Unknown status '{status}' for UID {ack_uid} from {client_addr}")
                     else:
@@ -321,6 +321,31 @@ class VMSTCPServer(Thread):
         finally:
             db.close()
 
+    def _handle_ack_fail(self, ack_uid, client_addr):
+        """
+        Looks up the event by instance_id in DB.
+        If found → Update status to 2 (FAILED).
+        """
+        db = SessionLocal()
+        try:
+            clean_uid = ack_uid.replace("\x00", "").strip()
+            event = db.query(VAEvent).filter(
+                VAEvent.instance_id == int(clean_uid)
+            ).first()
+
+            if event:
+                event.sent_status = 2  # FAILED
+                db.commit()
+                logger.warning(f"[ACK] ❌ Event DB#{event.id} (UID: {ack_uid}) marked as FAILED by {client_addr}")
+            else:
+                logger.debug(f"[ACK-FAIL] UID {ack_uid} not found in DB. From {client_addr}")
+
+        except Exception as e:
+            logger.error(f"[ACK-FAIL] DB error processing FAIL for UID {ack_uid}: {e}")
+            db.rollback()
+        finally:
+            db.close()
+
     # =========================================================================
     #  SENDER (fire-and-forget)
     # =========================================================================
@@ -340,10 +365,12 @@ class VMSTCPServer(Thread):
         ).start()
 
         while not self.stop_event.is_set():
+            logger.info("[SEND-LOOP] Starting cycle...")
 
             # If no clients → wait
             with self.clients_lock:
                 if not self.clients:
+                    logger.info(f"[SEND-LOOP] No clients connected. Waiting {self.poll_interval}s...")
                     self.stop_event.wait(self.poll_interval)
                     continue
 
@@ -362,8 +389,11 @@ class VMSTCPServer(Thread):
 
                 if not events:
                     db.close()
+                    logger.info(f"[SEND-LOOP] No unsent events found (sent_status=0). Waiting {self.poll_interval}s...")
                     self.stop_event.wait(self.poll_interval)
                     continue
+
+                logger.info(f"[SEND-LOOP] Found {len(events)} events to send.")
 
                 for event_db in events:
 

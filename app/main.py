@@ -31,7 +31,9 @@ try:
     # VA Server details (where we RECEIVE data from).
     VA_HOST = get_env_var("VA_HOST")
     VA_PORT = int(get_env_var("VA_PORT"))
-
+    SAVE_DIR = get_env_var("SAVE_DIR")
+    VMS_HOST = get_env_var("VMS_HOST")
+    VMS_PORT = int(get_env_var("VMS_PORT"))
     # VMS Performance parameters
     VMS_BATCH_SIZE = int(get_env_var("VMS_BATCH_SIZE"))
     VMS_THROTTLE_SLEEP = float(get_env_var("VMS_THROTTLE_SLEEP"))

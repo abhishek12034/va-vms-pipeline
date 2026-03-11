@@ -117,7 +117,8 @@ class VADataReceiver(Thread):
                 
                 data_size = struct.unpack_from(">i", self.buffer)[0]
                 if data_size <= 0:
-                    logger.warning(f"Received invalid packet size: {data_size}")
+                    raw_bytes = self.buffer[:4].hex()
+                    logger.warning(f"Received {'heartbeat (size 0)' if data_size == 0 else f'invalid packet size: {data_size}'} | Raw bytes: {raw_bytes}")
                     continue
                 
                 logger.debug(f"Reading payload of size: {data_size} bytes")
