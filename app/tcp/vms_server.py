@@ -44,24 +44,12 @@ class VMSTCPServer(Thread):
         Returns None if critical fields are missing.
         """
         try:
-            # --- Validation: Critical Fields Check ---
-            # If these are missing, the packet is technically invalid protocol-wise
-            mandatory_fields = {
-                "vas_id": event_db.vas_id,
-                "channel_id": event_db.channel_id,
-                "instance_id": event_db.instance_id,
-                "start_timestamp": event_db.start_timestamp
-            }
-            
-            for field_name, value in mandatory_fields.items():
-                if value is None:
-                    logger.error(f"Data Integrity Error: Event {event_db.id} is missing critical field '{field_name}'. Marking as corrupted.")
-                    return None
+            # Removed Validation Check - Store and send anyway
 
             # Reconstruct Header Struct
             event_output = EventOutput_v200()
-            event_output._vasID = event_db.vas_id.encode('utf-8')[:32]
-            event_output.channelID = event_db.channel_id
+            event_output._vasID = (event_db.vas_id or "").encode('utf-8')[:32]
+            event_output.channelID = event_db.channel_id or 0
             event_output.appID = event_db.app_id or 0
             event_output.eventID = 0 # Unique ID is now a string in eventAction
             event_output.numZones = event_db.num_zones or 0
@@ -236,6 +224,11 @@ class VMSTCPServer(Thread):
                 decoded = raw_bytes.decode('utf-8', 'ignore')
                 buffer += decoded
                 logger.debug(f"[ACK-LISTENER] Raw from {client_addr}: {raw_bytes!r} ({len(raw_bytes)} bytes)")
+                
+                # Prevent Memory Leak: unbounded malicious ACK stream without delimiter
+                if len(buffer) > 1024 * 1024: # 1MB Limit
+                    logger.error(f"[ACK-LISTENER] Security Alert: Buffer overflow detected for {client_addr}. Dropping client.")
+                    break
 
                 # Parse all complete ACK messages from the buffer
                 # Each ACK looks like: "ACK:SUCCESS:123456" or "ACK:FAIL:123456"
@@ -324,7 +317,8 @@ class VMSTCPServer(Thread):
     def _handle_ack_fail(self, ack_uid, client_addr):
         """
         Looks up the event by instance_id in DB.
-        If found → Update status to 2 (FAILED).
+        If found → Update status to 2 (FAILED). 
+        The cleanup worker will instantly requeue it or delete it if retries >= 3.
         """
         db = SessionLocal()
         try:
@@ -336,7 +330,7 @@ class VMSTCPServer(Thread):
             if event:
                 event.sent_status = 2  # FAILED
                 db.commit()
-                logger.warning(f"[ACK] ❌ Event DB#{event.id} (UID: {ack_uid}) marked as FAILED by {client_addr}")
+                logger.warning(f"[ACK] ❌ Event DB#{event.id} (UID: {ack_uid}) marked as FAILED by {client_addr}. Will be processed by cleanup.")
             else:
                 logger.debug(f"[ACK-FAIL] UID {ack_uid} not found in DB. From {client_addr}")
 
@@ -347,8 +341,48 @@ class VMSTCPServer(Thread):
             db.close()
 
     # =========================================================================
-    #  SENDER (fire-and-forget)
+    #  SENDER & CLEANUP
     # =========================================================================
+
+    def _cleanup_worker(self):
+        """
+        Runs periodically to manage failed events.
+        Instantly retries status=2 (FAILED) up to 3 times, then deletes them.
+        """
+        logger.info("[CLEANUP-WORKER] Started background cleanup thread.")
+        while not self.stop_event.is_set():
+            db = SessionLocal()
+            try:
+                # 1. Handle FAILED events (status=2) instantly
+                failed_events = db.query(VAEvent).filter(VAEvent.sent_status == 2).with_for_update().all()
+                for event in failed_events:
+                    # Refresh from the DB precisely so we are acting on the latest
+                    event.retry_count = (event.retry_count or 0) + 1
+                    
+                    if event.retry_count > 3:
+                        logger.warning(f"[CLEANUP] ❌ Event DB#{event.id} (UID: {event.instance_id}) failed {event.retry_count-1} times. Deleting permanently...")
+                        # Map file removal logic
+                        if event.image_path:
+                            abs_path = os.path.abspath(event.image_path)
+                            # Actually delete from file system
+                            if os.path.exists(abs_path):
+                                try: os.remove(abs_path)
+                                except Exception: pass
+                        db.delete(event)
+                    else:
+                        event.sent_status = 0
+                        event.sent_at = None
+                        logger.warning(f"[CLEANUP] Event {event.id} retrying ({event.retry_count}/3). Re-queuing.")
+
+                db.commit()
+            except Exception as e:
+                logger.error(f"[CLEANUP] DB error: {e}")
+                db.rollback()
+            finally:
+                db.close()
+            
+            # Check every 2 seconds to instantly process the failed queues
+            self.stop_event.wait(2.0)
 
     def run(self):
         """
@@ -361,6 +395,12 @@ class VMSTCPServer(Thread):
         # Start connection acceptor thread
         threading.Thread(
             target=self.handle_vms_connections,
+            daemon=True
+        ).start()
+
+        # Start cleanup thread
+        threading.Thread(
+            target=self._cleanup_worker,
             daemon=True
         ).start()
 
@@ -381,7 +421,7 @@ class VMSTCPServer(Thread):
                 # This ensures chronologically perfect delivery even if arrives out of sync
                 events = (
                     db.query(VAEvent)
-                    .filter(VAEvent.sent_status == 0, VAEvent.is_corrupted == 0)
+                    .filter(VAEvent.sent_status == 0)
                     .order_by(VAEvent.start_timestamp.asc(), VAEvent.id.asc())
                     .limit(self.batch_size)
                     .all()
@@ -400,43 +440,54 @@ class VMSTCPServer(Thread):
                     packet = self.pack_event(event_db)
 
                     if not packet:
-                        event_db.is_corrupted = 1
-                        logger.warning(f"[SEND] Event {event_db.id} marked corrupted (pack failed).")
+                        logger.warning(f"[SEND] Event {event_db.id} packet generation completely failed.")
                         continue
 
                     unique_id = str(event_db.instance_id)
                     sent_to_any = False
 
+                    # Prevent race condition: Mark it as SENT *before* HTTP push.
+                    # This ensures if the ACK arrives instantly during the send/sleep, 
+                    # it isn't overwritten by a massive batch commit at the end.
+                    event_db.sent_status = 1
+                    event_db.sent_at = datetime.datetime.utcnow()
+                    db.commit()
+
                     # Fire-and-forget: send to all connected clients, don't wait for ACK
+                    # FIX: Take a snapshot of the clients to prevent holding the lock during blocking I/O!
                     with self.clients_lock:
-                        dead_clients = []
+                        active_clients = list(self.clients)
+                        
+                    dead_clients = []
 
-                        for client_sock, client_addr in self.clients:
-                            try:
-                                logger.info(f"[SEND] Event {event_db.id} (UID: {unique_id}) -> {client_addr} | {len(packet)} bytes")
-                                client_sock.sendall(packet)
-                                sent_to_any = True
-                            except Exception as e:
-                                logger.warning(f"[SEND] 💀 Failed to send to {client_addr}: {e}")
-                                dead_clients.append((client_sock, client_addr))
+                    for client_sock, client_addr in active_clients:
+                        try:
+                            # Send WITHOUT holding the lock! This prevents a slow network from stalling the whole server loop.
+                            logger.info(f"[SEND] Event {event_db.id} (UID: {unique_id}) -> {client_addr} | {len(packet)} bytes")
+                            client_sock.sendall(packet)
+                            sent_to_any = True
+                        except Exception as e:
+                            logger.warning(f"[SEND] 💀 Failed to send to {client_addr}: {e}")
+                            dead_clients.append((client_sock, client_addr))
 
-                        for dead in dead_clients:
-                            if dead in self.clients:
-                                self.clients.remove(dead)
-                                logger.info(f"[CONN] Removed dead client {dead[1]}. Remaining: {len(self.clients)}")
+                    # Safely remove any clients that failed during the send process
+                    if dead_clients:
+                        with self.clients_lock:
+                            for dead in dead_clients:
+                                if dead in self.clients:
+                                    self.clients.remove(dead)
+                                    logger.info(f"[CONN] Removed dead client {dead[1]}. Remaining: {len(self.clients)}")
 
-                    # Mark as SENT in DB — ACK listener will handle deletion later
-                    if sent_to_any:
-                        event_db.sent_status = 1
-                        event_db.sent_at = datetime.datetime.utcnow()
-                        logger.debug(f"[SEND] Event {event_db.id} (UID: {unique_id}) marked as SENT.")
+                    # Revert to PENDING if all clients failed to receive the TCP packet
+                    if not sent_to_any:
+                        event_db.sent_status = 0
+                        db.commit()
+                        logger.debug(f"[SEND] Event {event_db.id} failed to send to any client. Reverted to PENDING.")
 
                     # Small throttle per event to avoid flooding
                     time.sleep(0.005)
 
-                # Single commit per batch
-                db.commit()
-                logger.debug(f"[SEND] Batch of {len(events)} events sent and committed.")
+                logger.debug(f"[SEND] Batch of {len(events)} events processed.")
 
                 time.sleep(self.throttle_sleep)
 

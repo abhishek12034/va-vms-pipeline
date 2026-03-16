@@ -53,6 +53,7 @@ class VAEvent(Base):
     image_path = Column(String, nullable=True) # Path to the image file on disk
     sent_status = Column(Integer, default=0) # 0: PENDING, 1: SENT TO VMS, 2: FAILED
     sent_at = Column(DateTime, nullable=True)# Timestamp of when it was sent to VMS
+    retry_count = Column(Integer, default=0) # Number of times this event was retried
     
     # --- JSON Metadata (Replaces redundant individual columns) ---
     event_info_json = Column(JSON, nullable=True)
@@ -75,6 +76,11 @@ def init_db():
         # Enable WAL mode for high-concurrency (no loss during high throughput)
         with engine.connect() as conn:
             conn.execute(text("PRAGMA journal_mode=WAL"))
+            try:
+                # Add retry_count if upgrading an existing dataset
+                conn.execute(text("ALTER TABLE va_events ADD COLUMN retry_count INTEGER DEFAULT 0"))
+            except Exception:
+                pass # column likely exists
             conn.commit()
             logger.info("Database WAL mode enabled.")
     except Exception as e:

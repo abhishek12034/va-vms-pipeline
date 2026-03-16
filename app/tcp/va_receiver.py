@@ -121,6 +121,12 @@ class VADataReceiver(Thread):
                     logger.warning(f"Received {'heartbeat (size 0)' if data_size == 0 else f'invalid packet size: {data_size}'} | Raw bytes: {raw_bytes}")
                     continue
                 
+                # Protect against Denial of Service (OOM Crash) from massive packets
+                if data_size > 20 * 1024 * 1024:  # 20MB limit
+                    logger.error(f"Security Alert: Incoming packet size ({data_size} bytes) exceeds 20MB limit. Dropping connection.")
+                    self.connected = False
+                    continue
+                
                 logger.debug(f"Reading payload of size: {data_size} bytes")
                 
                 # --- Step 2: Read payload based on size ---
@@ -224,20 +230,7 @@ class VADataReceiver(Thread):
             # Numeric format based on timestamp and channel, suitable for BigInteger.
             unique_instance_id = (int(time.time() * 1000) * 1000) + (event.channelID % 1000)
 
-            # --- Validation: Critical Fields Check ---
             is_corrupted = 0
-            mandatory_fields = {
-                "vas_id": event.vasID,
-                "channel_id": event.channelID,
-                "start_timestamp": event.stTimeStamp
-            }
-            
-            for field_name, value in mandatory_fields.items():
-                if value is None or (isinstance(value, str) and not value.strip()):
-                    logger.error(f"VA Data Integrity Error: Incoming event is missing critical field '{field_name}'. Marking as corrupted.")
-                    is_corrupted = 1
-                    break
-
             db_event = VAEvent(
                 # From Header
                 vas_id=event.vasID,
