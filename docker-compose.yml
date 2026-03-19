@@ -8,5 +8,5 @@ services:
       - .env
     volumes:
       - ./.env:/app/.env
-      - ./data:/app/data
-      - ./logs:/app/logs
+      - /opt/va_vms_pipeline/data:/app/data
+      - /opt/va_vms_pipeline/logs:/app/logs

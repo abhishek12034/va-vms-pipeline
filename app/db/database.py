@@ -24,24 +24,24 @@ class VAEvent(Base):
     __tablename__ = "va_events"
 
     # Primary key for inner database referencing
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     
     # --- EventOutput_v200 Fields (Core Header) ---
-    vas_id = Column(String, index=True)      # ID of the Analytics Server
+    vas_id = Column(String(100), index=True)      # ID of the Analytics Server
     channel_id = Column(Integer)             # Camera channel number
     app_id = Column(Integer)                 # Application/Algorithm ID
     event_id = Column(Integer)               # Specific event code
     num_zones = Column(Integer)              # Number of zones involved
-    zone_ids = Column(String)                # List of zone IDs (stored as "1,2,3")
+    zone_ids = Column(String(512))                # List of zone IDs (stored as "1,2,3")
     clip_size = Column(Integer)              # Video clip size in bytes
-    clip_name = Column(String)               # Name of the video clip
-    instance_id = Column(BigInteger)         # Unique tracking instance
+    clip_name = Column(String(512))               # Name of the video clip
+    instance_id = Column(String(36), unique=True, index=True)         # Unique tracking instance (UUID)
     start_timestamp = Column(BigInteger, index=True)     # Event start time
     end_timestamp = Column(BigInteger)       # Event end time
     event_priority = Column(Integer)         # Severity level
-    object_info = Column(String)             # OCR text (like License Plate)
-    event_msg = Column(String)               # Text message (e.g. "Wrong Way")
-    event_action = Column(String)            # Action taken (e.g. "Alarm")
+    object_info = Column(String(512))             # OCR text (like License Plate)
+    event_msg = Column(String(512))               # Text message (e.g. "Wrong Way")
+    event_action = Column(String(512))            # Action taken (e.g. "Alarm")
     result_flag = Column(Integer)            # Status flag
     object_property_1 = Column(Integer)      # Custom property (often Color)
     object_property_2 = Column(Integer)      # Custom property (often Vehicle Type)
@@ -50,7 +50,7 @@ class VAEvent(Base):
     no_of_snaps = Column(Integer)            # Number of snapshots taken
 
     # --- Image & Forwarding Meta ---
-    image_path = Column(String, nullable=True) # Path to the image file on disk
+    image_path = Column(String(1024), nullable=True) # Path to the image file on disk
     sent_status = Column(Integer, default=0) # 0: PENDING, 1: SENT TO VMS, 2: FAILED
     sent_at = Column(DateTime, nullable=True)# Timestamp of when it was sent to VMS
     retry_count = Column(Integer, default=0) # Number of times this event was retried
@@ -64,8 +64,7 @@ class VAEvent(Base):
     is_corrupted = Column(Integer, default=0) # 0: NORMAL, 1: CORRUPTED (Missing Critical Fields)
 
 # --- SQLAlchemy Engine Setup ---
-# check_same_thread=False is needed for SQLite to work with FastAPI
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def init_db():
@@ -73,16 +72,6 @@ def init_db():
     try:
         Base.metadata.create_all(bind=engine)
         logger.info("Database tables verified/created.")
-        # Enable WAL mode for high-concurrency (no loss during high throughput)
-        with engine.connect() as conn:
-            conn.execute(text("PRAGMA journal_mode=WAL"))
-            try:
-                # Add retry_count if upgrading an existing dataset
-                conn.execute(text("ALTER TABLE va_events ADD COLUMN retry_count INTEGER DEFAULT 0"))
-            except Exception:
-                pass # column likely exists
-            conn.commit()
-            logger.info("Database WAL mode enabled.")
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}", exc_info=True)
         raise

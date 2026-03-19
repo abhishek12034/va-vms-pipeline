@@ -14,3 +14,7 @@ ARCHITECTURE.md
 ARCHITECTURE.docx
 README.md
 vms_client_dummy.py
+va_server_dummy.py
+mysql_data/
+data/
+logs/

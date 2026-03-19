@@ -40,23 +40,18 @@ def start_dummy_vms_client(host="127.0.0.1", port=12000):
                 channel_id = struct.unpack_from(">h", payload, 32)[0]
                 instance_id = struct.unpack_from(">q", payload, 176)[0]
                 
-                # Extract eventAction string to find the UID
-                event_action_raw = payload[262:262+256].decode('utf-8', 'ignore').strip('\x00')
+                # Use instanceId directly for tracking!
+                unique_id = str(instance_id)
                 
-                # Format is "UID:timestamp_channel|original_action"
-                unique_id = "unknown"
-                if "UID:" in event_action_raw:
-                    unique_id = event_action_raw.split("UID:")[1].split("|")[0]
-                
-                print(f"Parsed Event: Channel={channel_id}, InstanceID={instance_id}, UID={unique_id}")
+                print(f"Parsed Event: Channel={channel_id}, InstanceID={instance_id}, TrackingID={unique_id}")
             except Exception as e:
                 print(f"Parsing error: {e}")
                 unique_id = "error_parsing"
             
-            # 4. Send Explicit ACK back with UID
+            # 4. Send Explicit ACK back with unique integer ID
             # New Format: ACK:SUCCESS:<unique_id>
-            ack_msg = f"ACK:SUCCESS:{unique_id}"
-            print(f"Sending Explicit ACK: {ack_msg}")
+            ack_msg = f"ACK:SUCCESS:{unique_id}\n"
+            print(f"Sending Explicit ACK: {ack_msg.strip()}")
             sock.sendall(ack_msg.encode('utf-8'))
 
     except Exception as e:

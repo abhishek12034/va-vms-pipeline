@@ -10,9 +10,14 @@ WORKDIR /app
 
 # Install system dependencies
 # libglib2.0-0 and libgl1-mesa-glx might be needed even with headless for some cv2 internal calls
+# default-libmysqlclient-dev, build-essential, pkg-config are needed for MySQL client libraries/compilation
 RUN apt-get update && apt-get install -y \
     libglib2.0-0 \
     libgl1 \
+    default-libmysqlclient-dev \
+    build-essential \
+    pkg-config \
+    netcat-openbsd \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the requirements file first to leverage Docker cache

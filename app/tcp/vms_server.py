@@ -59,16 +59,19 @@ class VMSTCPServer(Thread):
                     event_output.zoneId[i] = z
             event_output.clipSize = event_db.clip_size or 0
             event_output._clipName = (event_db.clip_name or "").encode('utf-8')[:64]
-            event_output.instanceId = event_db.instance_id or 0
-            event_output.stTimeStamp = event_db.start_timestamp
+            # Convert string ID back into int64 to fit in the physical struct
+            try:
+                event_output.instanceId = int(event_db.instance_id) if event_db.instance_id else 0
+            except ValueError:
+                event_output.instanceId = 0
+            event_output.stTimeStamp = event_db.start_timestamp or 0
             event_output.endTimeStamp = event_db.end_timestamp or 0
             event_output.eventPriority = event_db.event_priority or 0
             event_output._objectInfo = (event_db.object_info or "").encode('utf-8')[:32]
             event_output._eventMsg = (event_db.event_msg or "").encode('utf-8')[:32]
-            # Embed unique instance_id into eventAction for ACK tracking.
-            tracking_uid = str(event_db.instance_id)
-            action_str = f"UID:{tracking_uid}|{event_db.event_action or ''}"
-            event_output._eventAction = action_str.encode('utf-8')[:256]
+            
+            # Pass original event action directly (No UID string embedding)
+            event_output._eventAction = (event_db.event_action or "").encode('utf-8')[:256]
             event_output.resultFlag = event_db.result_flag or 0
             event_output.objectProperty1 = event_db.object_property_1 or 0
             event_output.objectProperty2 = event_db.object_property_2 or 0
@@ -206,10 +209,10 @@ class VMSTCPServer(Thread):
         When an ACK arrives, looks up the instance_id in DB and deletes the event.
         
         ACK Format: "ACK:SUCCESS:<instance_id>" or "ACK:FAIL:<instance_id>"
-        Multiple ACKs may arrive concatenated in a single recv().
+        Supports both Newline-terminated strings & 4-byte Length-Prefixed strings!
         """
         logger.info(f"[ACK-LISTENER] Started for {client_addr}")
-        buffer = ""
+        buffer = b""
 
         while not self.stop_event.is_set():
             try:
@@ -221,47 +224,37 @@ class VMSTCPServer(Thread):
                     logger.warning(f"[ACK-LISTENER] Client {client_addr} disconnected (empty recv).")
                     break
 
-                decoded = raw_bytes.decode('utf-8', 'ignore')
-                buffer += decoded
-                logger.debug(f"[ACK-LISTENER] Raw from {client_addr}: {raw_bytes!r} ({len(raw_bytes)} bytes)")
+                logger.info(f"[ACK-LISTENER] Raw Data Received from {client_addr}: {raw_bytes!r} ({len(raw_bytes)} bytes)")
+                buffer += raw_bytes
                 
-                # Prevent Memory Leak: unbounded malicious ACK stream without delimiter
-                if len(buffer) > 1024 * 1024: # 1MB Limit
-                    logger.error(f"[ACK-LISTENER] Security Alert: Buffer overflow detected for {client_addr}. Dropping client.")
+                # Security: Prevent Buffer overflow
+                if len(buffer) > 1 * 1024 * 1024:
+                    logger.error(f"[ACK-LISTENER] Buffer overflow for {client_addr}. Closing.")
                     break
 
-                # Parse all complete ACK messages from the buffer
-                # Each ACK looks like: "ACK:SUCCESS:123456" or "ACK:FAIL:123456"
-                # They may arrive concatenated: "ACK:SUCCESS:111ACK:SUCCESS:222"
-                parts = buffer.split("ACK:")
-
-                # First element is anything before the first "ACK:" (usually empty string)
-                # Keep the last part in buffer if it might be incomplete
-                buffer = ""
-
-                for i, part in enumerate(parts):
-                    part = part.strip()
-                    if not part:
+                # Stream Parsing Loop
+                while True:
+                    # Method 1: Newline-delimited (For simple testing clients)
+                    if b"\n" in buffer:
+                        line_b, buffer = buffer.split(b"\n", 1)
+                        line = line_b.decode('utf-8', 'ignore').replace('\x00', '').strip()
+                        self._process_ack_line(line, client_addr)
                         continue
+                        
+                    # Method 2: 4-Byte Length Prefix (For actual VMS client)
+                    if len(buffer) >= 4:
+                        payload_len = int.from_bytes(buffer[:4], byteorder='big')
+                        
+                        # Sanity check: between 4 and 1000 characters
+                        if 4 <= payload_len <= 1000 and len(buffer) >= 4 + payload_len:
+                            payload_b = buffer[4:4+payload_len]
+                            line = payload_b.decode('utf-8', 'ignore').replace('\x00', '').strip()
+                            buffer = buffer[4+payload_len:] # Consume
+                            self._process_ack_line(line, client_addr)
+                            continue
 
-                    # Parse "STATUS:UID"
-                    tokens = part.split(":")
-                    if len(tokens) >= 2:
-                        status = tokens[0]   # SUCCESS or FAIL
-                        ack_uid = tokens[1]  # instance_id as string
-
-                        logger.info(f"[ACK-LISTENER] Received ACK:{status}:{ack_uid} from {client_addr}")
-
-                        if status == "SUCCESS":
-                            self._handle_ack_success(ack_uid, client_addr)
-                        elif status == "FAIL":
-                            self._handle_ack_fail(ack_uid, client_addr)
-                        else:
-                            logger.warning(f"[ACK-LISTENER] Unknown status '{status}' for UID {ack_uid} from {client_addr}")
-                    else:
-                        # Potentially incomplete — buffer it for next recv
-                        buffer = "ACK:" + part
-                        logger.debug(f"[ACK-LISTENER] Incomplete ACK fragment buffered: '{buffer}'")
+                    # If neither matched completely, wait for more chunks
+                    break
 
             except socket.timeout:
                 # No data right now — normal, just loop back
@@ -277,6 +270,24 @@ class VMSTCPServer(Thread):
         self._remove_client(client_sock, client_addr)
         logger.info(f"[ACK-LISTENER] Stopped for {client_addr}")
 
+    def _process_ack_line(self, line, client_addr):
+        if not line: return
+        if line.startswith("ACK:"):
+            parts = line[4:].split(":")
+            if len(parts) >= 2:
+                status = parts[0].strip()   # SUCCESS / FAIL
+                ack_uid = parts[1].strip()  # instance_id
+                
+                logger.info(f"[ACK-LISTENER] Processing -> {status}:{ack_uid} from {client_addr}")
+                if status == "SUCCESS":
+                    self._handle_ack_success(ack_uid, client_addr)
+                elif status == "FAIL":
+                    self._handle_ack_fail(ack_uid, client_addr)
+            else:
+                logger.warning(f"[ACK-LISTENER] Malformed ACK line: '{line}'")
+        else:
+            logger.warning(f"[ACK-LISTENER] Unknown protocol line: '{line}'")
+
     def _handle_ack_success(self, ack_uid, client_addr):
         """
         Looks up the event by instance_id in DB.
@@ -285,9 +296,8 @@ class VMSTCPServer(Thread):
         """
         db = SessionLocal()
         try:
-            clean_uid = ack_uid.replace("\x00", "").strip()
             event = db.query(VAEvent).filter(
-                VAEvent.instance_id == int(clean_uid)
+                VAEvent.instance_id == ack_uid
             ).first()
 
             if event:
@@ -322,9 +332,8 @@ class VMSTCPServer(Thread):
         """
         db = SessionLocal()
         try:
-            clean_uid = ack_uid.replace("\x00", "").strip()
             event = db.query(VAEvent).filter(
-                VAEvent.instance_id == int(clean_uid)
+                VAEvent.instance_id == ack_uid
             ).first()
 
             if event:
@@ -346,21 +355,37 @@ class VMSTCPServer(Thread):
 
     def _cleanup_worker(self):
         """
-        Runs periodically to manage failed events.
+        Runs periodically to manage failed events and lost events.
         Instantly retries status=2 (FAILED) up to 3 times, then deletes them.
+        Also retries status=1 (SENT) if no ACK received after 1 hour, up to 3 times.
         """
         logger.info("[CLEANUP-WORKER] Started background cleanup thread.")
         while not self.stop_event.is_set():
             db = SessionLocal()
             try:
                 # 1. Handle FAILED events (status=2) instantly
-                failed_events = db.query(VAEvent).filter(VAEvent.sent_status == 2).with_for_update().all()
-                for event in failed_events:
+                # 2. Handle SENT events (status=1) without ACK for > 1 hour
+                one_hour_ago = datetime.datetime.utcnow() - datetime.timedelta(hours=1)
+                
+                events_to_retry = db.query(VAEvent).filter(
+                    or_(
+                        VAEvent.sent_status == 2,
+                        (VAEvent.sent_status == 1) & (VAEvent.sent_at <= one_hour_ago)
+                    )
+                ).with_for_update().all()
+
+                for event in events_to_retry:
                     # Refresh from the DB precisely so we are acting on the latest
                     event.retry_count = (event.retry_count or 0) + 1
                     
                     if event.retry_count > 3:
-                        logger.warning(f"[CLEANUP] ❌ Event DB#{event.id} (UID: {event.instance_id}) failed {event.retry_count-1} times. Deleting permanently...")
+                        logger.warning(f"[CLEANUP] ❌ Event DB#{event.id} (UID: {event.instance_id}) failed or no ACK 3 times. Deleting permanently...")
+                        
+                        # --- DEBUG: Dump the exact reason this might be failing ---
+                        logger.warning(f"-> FAILED EVENT DEBUG DUMP: Action='{event.event_action}', Message='{event.event_msg}', "
+                                       f"Image='{event.image_path}', Priority={event.event_priority}, "
+                                       f"ClipSize={event.clip_size}, ResultFlag={event.result_flag}")
+                        
                         # Map file removal logic
                         if event.image_path:
                             abs_path = os.path.abspath(event.image_path)

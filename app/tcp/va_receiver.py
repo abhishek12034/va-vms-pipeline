@@ -6,6 +6,7 @@ import os
 import cv2
 import numpy as np
 import ctypes
+import uuid
 from threading import Thread, Event
 from app.tcp.structs import EventOutput_v200, EventInfo, EventExtraData
 from app.db.database import SessionLocal, VAEvent
@@ -36,6 +37,17 @@ class VADataReceiver(Thread):
         # Start with a sensible default buffer (1MB) and grow it dynamically if needed 
         # to avoid hard limits while maintaining performance for typical packets.
         self.buffer = bytearray(1024 * 1024)
+        
+    def close_socket(self):
+        """Safely closes the client socket and resets connection state."""
+        if self.client:
+            try:
+                # self.client.shutdown(socket.SHUT_RDWR)
+                self.client.close()
+            except Exception:
+                pass
+            self.client = None
+        self.connected = False
 
     def read_n_bytes(self, n: int):
         """
@@ -82,6 +94,7 @@ class VADataReceiver(Thread):
         """
         while not self.stop_event.is_set():
             try:
+                self.close_socket() # Ensure old socket is closed before reconnecting
                 logger.info(f"Connecting to VA {self.host}:{self.port}...")
                 self.client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 # Setting a 30s timeout to allow for longer idle gaps
@@ -112,7 +125,7 @@ class VADataReceiver(Thread):
                 if read_result is None: # Just an idle timeout, continue waiting
                     continue
                 if not read_result:     # Real error or disconnect
-                    self.connected = False
+                    self.close_socket()
                     continue
                 
                 data_size = struct.unpack_from(">i", self.buffer)[0]
@@ -124,7 +137,7 @@ class VADataReceiver(Thread):
                 # Protect against Denial of Service (OOM Crash) from massive packets
                 if data_size > 20 * 1024 * 1024:  # 20MB limit
                     logger.error(f"Security Alert: Incoming packet size ({data_size} bytes) exceeds 20MB limit. Dropping connection.")
-                    self.connected = False
+                    self.close_socket()
                     continue
                 
                 logger.debug(f"Reading payload of size: {data_size} bytes")
@@ -132,7 +145,7 @@ class VADataReceiver(Thread):
                 # --- Step 2: Read payload based on size ---
                 # Mid-packet timeout is treated as a disconnect here
                 if not self.read_n_bytes(data_size):
-                    self.connected = False
+                    self.close_socket()
                     continue
                 
                 # --- Step 3: Parse Header Struct (EventOutput_v200) ---
@@ -188,7 +201,7 @@ class VADataReceiver(Thread):
             except Exception as e:
                 if not self.stop_event.is_set():
                     logger.error(f"VA Loop Error: {e}", exc_info=True)
-                self.connected = False
+                self.close_socket()
                 time.sleep(1)
 
     # Removed process_image to stop drawing red lines on the frames.
@@ -226,9 +239,11 @@ class VADataReceiver(Thread):
             info_json = struct_to_dict(info)
             extra_json = struct_to_dict(extra)
 
-            # --- Generate Unique Instance ID ---
-            # Numeric format based on timestamp and channel, suitable for BigInteger.
-            unique_instance_id = (int(time.time() * 1000) * 1000) + (event.channelID % 1000)
+            # --- Generate Unique Instance ID (Int64) ---
+            # Generating a 63-bit integer so it fits elegantly into the `instanceId` c_int64 field of the struct
+            # It's kept as a string in the DB to avoid complicated SQLAlchemy migrations
+            import random
+            unique_instance_id = str(random.getrandbits(63))
 
             is_corrupted = 0
             db_event = VAEvent(
@@ -273,10 +288,5 @@ class VADataReceiver(Thread):
     def stop(self):
         """Cleanly shuts down the thread and socket."""
         self.stop_event.set()
-        if self.client:
-            try:
-                self.client.shutdown(socket.SHUT_RDWR)
-                self.client.close()
-            except:
-                pass
+        self.close_socket()
         logger.info("VA Receiver stopped.")

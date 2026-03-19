@@ -1,7 +1,9 @@
 fastapi
 uvicorn
 sqlalchemy
-aiosqlite
+pymysql
+mysqlclient
+cryptography
 pydantic-settings
 opencv-python-headless
 numpy
