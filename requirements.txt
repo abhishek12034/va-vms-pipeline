@@ -5,6 +5,5 @@ pymysql
 mysqlclient
 cryptography
 pydantic-settings
-opencv-python-headless
-numpy
 python-multipart
+python-dotenv

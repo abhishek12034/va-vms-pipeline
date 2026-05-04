@@ -56,7 +56,7 @@ except Exception as e:
 def startup_event():
     """
     Called when FastAPI starts.
-    1. Sets up the SQLite database tables.
+    1. Sets up the MySQL database tables.
     2. Starts the background Thread for the VA Receiver.
     3. Starts the background Thread for the VMS TCP Server.
     """
@@ -99,8 +99,8 @@ def health_check():
 
 @app.get("/events", response_model=List[VAEventResponse], tags=["Events"])
 def get_events(
-    skip: int = 0, 
-    limit: int = 100, 
+    skip: int = Query(0, ge=0), 
+    limit: int = Query(100, ge=1, le=1000), 
     db: Session = Depends(get_db)
 ):
     """

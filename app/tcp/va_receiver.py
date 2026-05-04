@@ -3,8 +3,8 @@ import struct
 import logging
 import time
 import os
-import cv2
-import numpy as np
+import random
+import datetime
 import ctypes
 import uuid
 from threading import Thread, Event
@@ -20,7 +20,7 @@ class VADataReceiver(Thread):
     1. Connecting to the remote VA Server via TCP.
     2. Reading binary data packets according to the custom protocol.
     3. Parsing the packets into C-structs and images.
-    4. Saving everything into the SQLite database.
+    4. Saving everything into the MySQL database.
     """
     def __init__(self, host: str, port: int, save_dir: str = "events"):
         super().__init__()
@@ -173,12 +173,12 @@ class VADataReceiver(Thread):
                     # Note: EventExtraData is OUTSIDE the cumulative block in this version.
                     info_size = ctypes.sizeof(EventInfo)
                     extra_size = ctypes.sizeof(EventExtraData)
-                    jpeg_image_size = cumulative_size - info_size
+                    media_payload_size = cumulative_size - info_size
                     
-                    if jpeg_image_size > 0 and (idx + jpeg_image_size) <= data_size:
-                        image_data = self.buffer[idx : idx + jpeg_image_size]
-                        idx += jpeg_image_size
-                        logger.debug(f"Extracted JPEG image ({jpeg_image_size} bytes)")
+                    if media_payload_size > 0 and (idx + media_payload_size) <= data_size:
+                        image_data = self.buffer[idx : idx + media_payload_size]
+                        idx += media_payload_size
+                        logger.debug(f"Extracted media payload ({media_payload_size} bytes)")
                         
                         # Parse EventInfo (Bounding Box info)
                         if data_size - idx >= info_size:
@@ -215,8 +215,19 @@ class VADataReceiver(Thread):
             # --- Save Image to Disk ---
             image_path = None
             if image_data:
-                # Generate a unique filename: event_<channel>_<timestamp>.jpg
-                filename = f"event_ch{event.channelID}_{int(time.time() * 1000)}.jpg"
+                # Detect the extension from the clip name, default to .jpg
+                # This allow supporting both images and video clips (e.g. .mp4) 
+                # based on the nomenclature provided by the VA server.
+                clip_name = event.clipName or ""
+                ext = ".jpg"
+                if "." in clip_name:
+                    potential_ext = os.path.splitext(clip_name)[1].lower()
+                    # Mapping common media extensions
+                    if potential_ext in [".mp4", ".avi", ".mkv", ".mov", ".png", ".jpeg", ".jpg"]:
+                        ext = potential_ext
+
+                # Generate a unique filename: event_<channel>_<timestamp><ext>
+                filename = f"event_ch{event.channelID}_{int(time.time() * 1000)}{ext}"
                 image_path = os.path.join(self.save_dir, filename)
                 
                 with open(image_path, "wb") as f:
@@ -239,13 +250,26 @@ class VADataReceiver(Thread):
             info_json = struct_to_dict(info)
             extra_json = struct_to_dict(extra)
 
+            # --- Data Integrity Check ---
+            # If we didn't extract an image or the detailed info struct, 
+            # the packet was either malformed or incomplete from the VA source.
+            is_corrupted = 0
+            if not image_data or not info:
+                is_corrupted = 1
+                logger.warning(f"Event {event.eventMsg} from channel {event.channelID} marked as CORRUPTED (Missing Image/Info)")
+            
             # --- Generate Unique Instance ID (Int64) ---
             # Generating a 63-bit integer so it fits elegantly into the `instanceId` c_int64 field of the struct
             # It's kept as a string in the DB to avoid complicated SQLAlchemy migrations
-            import random
             unique_instance_id = str(random.getrandbits(63))
+            
+            # Protocol Fix: If VA sends 0 for clipSize, use the actual image size.
+            # VMS systems often require this to be non-zero for event registration.
+            final_clip_size = event.clipSize
+            if (final_clip_size or 0) <= 0 and image_data:
+                final_clip_size = len(image_data)
+                logger.info(f"Fixed clip_size (was 0, now {final_clip_size}) for channel {event.channelID}")
 
-            is_corrupted = 0
             db_event = VAEvent(
                 # From Header
                 vas_id=event.vasID,
@@ -254,7 +278,7 @@ class VADataReceiver(Thread):
                 event_id=event.eventID,
                 num_zones=event.numZones,
                 zone_ids=zone_ids_str,
-                clip_size=event.clipSize,
+                clip_size=final_clip_size,
                 clip_name=event.clipName,
                 instance_id=unique_instance_id,
                 start_timestamp=event.stTimeStamp,

@@ -3,10 +3,9 @@
 This document provides a comprehensive end-to-end overview of the VA-VMS Pipeline architecture, detailing the data flow, communication protocols, and resilience mechanisms.
 
 ---
-
 ## 1. System Overview
 
-The **VA-VMS Pipeline** is a specialized middleware service designed to ingest event data from Video Analytics (VA) servers and deliver it reliably to Video Management Systems (VMS). It acts as a resilient buffer, protocol converter, and monitoring hub, ensuring that if the VMS goes offline, events are natively cached in an SQLite database and continuously retried until they are firmly acknowledged.
+The **VA-VMS Pipeline** is a specialized middleware service designed to ingest event data from Video Analytics (VA) servers and deliver it reliably to Video Management Systems (VMS). It acts as a resilient buffer, protocol converter, and monitoring hub, ensuring that if the VMS goes offline, events are natively cached in a MySQL database and continuously retried until they are firmly acknowledged.
 
 ### High-Level Block Diagram
 
@@ -18,7 +17,7 @@ graph TD
 
     subgraph "VA-VMS Pipeline (This Service)"
         Receiver[VA Data Receiver Thread]
-        DB[(SQLite DB + Disk)]
+        DB[(MySQL DB + Disk)]
         Dispatcher[VMS Server Thread]
         Cleanup[Cleanup/Retry Worker]
         API[FastAPI Monitoring]
@@ -49,9 +48,9 @@ The "Ingestion" engine runs as a dedicated background thread.
 - **Storage Strategy**: Extracts JPEGs to `/events`, parses the binary schemas into JSON data, and inserts everything natively into the `VAEvent` database model.
 - **Tracking ID Generation**: Discards the potentially conflicting upstream `instanceId` and generates a safe, **random 63-bit integer**. This acts as our internal collision-proof tracker while retaining strict compatibility natively inside the `ctypes.c_int64` protocol struct without breaking downstream clients.
 
-### B. Persistence Layer (SQLite + Local Storage)
+### B. Persistence Layer (MySQL + Local Storage)
 The system uses a highly available "Store-and-Forward" model.
-- **SQLite (WAL Mode)**: Stores all event metadata. Write-Ahead Logging (WAL) mode supports high-concurrency between the receivers and dispatchers.
+- **MySQL Database**: Stores all event metadata, providing high-concurrency between the receivers and dispatchers.
 - **Local Disk**: Image payloads are saved as `.jpg` files instead of database BLOBs.
 - **State Tracking**: Uses a `sent_status` column (`0 = PENDING`, `1 = SENT`, `2 = FAILED`).
 

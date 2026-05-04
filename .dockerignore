@@ -1,20 +1,40 @@
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
-.db
-.sqlite
+
+# Local database files
+*.db
+*.sqlite
+mysql_data/
+data/
+
+# Environment variables and secrets
 .env
-events/
+
+# Logs and events
 logs/
+events/
+
+# Git and IDE configurations
 .git/
+.gitignore
 .vscode/
 .idea/
+
+# Documentation
 ARCHITECTURE.md
 ARCHITECTURE.docx
 README.md
+docs/
+
+# Testing and Dummy files
+.pytest_cache/
 vms_client_dummy.py
 va_server_dummy.py
-mysql_data/
-data/
-logs/
+dummy_event.png
+
+# Docker configuration files
+Dockerfile
+docker-compose.yml

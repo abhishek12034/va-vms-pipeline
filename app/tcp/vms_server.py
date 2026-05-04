@@ -46,18 +46,33 @@ class VMSTCPServer(Thread):
         try:
             # Removed Validation Check - Store and send anyway
 
+            # Binary Data size calculation (Moved up to enable clipSize fallback)
+            image_data = b""
+            if event_db.image_path and os.path.exists(event_db.image_path):
+                try:
+                    with open(event_db.image_path, "rb") as f:
+                        image_data = f.read()
+                except Exception as e:
+                    logger.error(f"Error reading image file {event_db.image_path}: {e}")
+            
+            media_size = len(image_data)
+
             # Reconstruct Header Struct
             event_output = EventOutput_v200()
             event_output._vasID = (event_db.vas_id or "").encode('utf-8')[:32]
             event_output.channelID = event_db.channel_id or 0
             event_output.appID = event_db.app_id or 0
-            event_output.eventID = 0 # Unique ID is now a string in eventAction
+            event_output.eventID = event_db.event_id or 0 # Restore actual event code!
             event_output.numZones = event_db.num_zones or 0
             if event_db.zone_ids:
                 zones = [int(z) for z in event_db.zone_ids.split(",")[:16]]
                 for i, z in enumerate(zones):
                     event_output.zoneId[i] = z
-            event_output.clipSize = event_db.clip_size or 0
+            
+            # Protocol Fix: VMS rejects packets with clipSize=0.
+            # Fallback to media size if no video clip is present.
+            event_output.clipSize = event_db.clip_size if (event_db.clip_size and event_db.clip_size > 0) else media_size
+            
             event_output._clipName = (event_db.clip_name or "").encode('utf-8')[:64]
             # Convert string ID back into int64 to fit in the physical struct
             try:
@@ -82,10 +97,35 @@ class VMSTCPServer(Thread):
             # Reconstruct Detailed Info Struct from JSON
             event_info = EventInfo()
             e_info = event_db.event_info_json or {}
+            
+            # Base Coordinates
             event_info.topLeftCol = e_info.get('topLeftCol', 0)
             event_info.topLeftRow = e_info.get('topLeftRow', 0)
             event_info.buttomRightCol = e_info.get('buttomRightCol', 0)
             event_info.buttomRightRow = e_info.get('buttomRightRow', 0)
+            
+            # Evidence 1
+            event_info.evidenceTimeStamp_1 = e_info.get('evidenceTimeStamp_1', 0)
+            event_info.topLeftCol_1 = e_info.get('topLeftCol_1', 0)
+            event_info.topLeftRow_1 = e_info.get('topLeftRow_1', 0)
+            event_info.buttomRightCol_1 = e_info.get('buttomRightCol_1', 0)
+            event_info.buttomRightRow_1 = e_info.get('buttomRightRow_1', 0)
+            
+            # Evidence 2
+            event_info.evidenceTimeStamp_2 = e_info.get('evidenceTimeStamp_2', 0)
+            event_info.topLeftCol_2 = e_info.get('topLeftCol_2', 0)
+            event_info.topLeftRow_2 = e_info.get('topLeftRow_2', 0)
+            event_info.buttomRightCol_2 = e_info.get('buttomRightCol_2', 0)
+            event_info.buttomRightRow_2 = e_info.get('buttomRightRow_2', 0)
+            
+            # Evidence 3
+            event_info.evidenceTimeStamp_3 = e_info.get('evidenceTimeStamp_3', 0)
+            event_info.topLeftCol_3 = e_info.get('topLeftCol_3', 0)
+            event_info.topLeftRow_3 = e_info.get('topLeftRow_3', 0)
+            event_info.buttomRightCol_3 = e_info.get('buttomRightCol_3', 0)
+            event_info.buttomRightRow_3 = e_info.get('buttomRightRow_3', 0)
+            
+            # Resolution & Vehicle Data
             event_info.rgbWidth = e_info.get('rgbWidth', 0)
             event_info.rgbHeight = e_info.get('rgbHeight', 0)
             event_info.vehicleTopLeftCol = e_info.get('vehicleTopLeftCol', 0)
@@ -106,21 +146,11 @@ class VMSTCPServer(Thread):
             event_extra.isHeaddressPresent = e_extra.get('isHeaddressPresent', 0)
             event_extra.isBagPresent = e_extra.get('isBagPresent', 0)
 
-            # Binary Data size calculation
-            image_data = b""
-            if event_db.image_path and os.path.exists(event_db.image_path):
-                try:
-                    with open(event_db.image_path, "rb") as f:
-                        image_data = f.read()
-                except Exception as e:
-                    logger.error(f"Error reading image file {event_db.image_path}: {e}")
-            
-            jpeg_size = len(image_data)
             info_size = ctypes.sizeof(EventInfo)
             extra_size = ctypes.sizeof(EventExtraData)
             
-            # Reference logic: cumulative_size = Image + Info
-            cumulative_size = jpeg_size + info_size
+            # Reference logic: cumulative_size = Media + Info
+            cumulative_size = media_size + info_size
             
             # Payload size (Total packet excluding first 4-byte length prefix)
             # Layout: [Header] + [Cumulative_Size_Field (4 bytes)] + [Image] + [Info] + [ExtraData]
@@ -134,8 +164,9 @@ class VMSTCPServer(Thread):
             full_packet += bytes(event_info)
             full_packet += bytes(event_extra)
             
-            logger.debug(f"Assembled packet for event {event_db.id}. Payload: {payload_size}, Image: {jpeg_size}")
+            logger.debug(f"Assembled packet for event {event_db.id}. Payload: {payload_size}, Media: {media_size}, ClipSize: {event_output.clipSize}")
             return full_packet
+
         except Exception as e:
             logger.error(f"Packing error for event {event_db.id}: {e}")
             return None
@@ -165,11 +196,14 @@ class VMSTCPServer(Thread):
                 client_sock, addr = self.server_socket.accept()
                 logger.info(f"[CONN] New VMS client connected from {addr}")
 
-                # Enable TCP Keepalive
+                # Enable TCP Keepalive (Guard platform-specific options)
                 client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10)
-                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
-                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+                if hasattr(socket, "TCP_KEEPIDLE"):
+                    client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10)
+                if hasattr(socket, "TCP_KEEPINTVL"):
+                    client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+                if hasattr(socket, "TCP_KEEPCNT"):
+                    client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
 
                 with self.clients_lock:
                     self.clients.append((client_sock, addr))
@@ -339,7 +373,27 @@ class VMSTCPServer(Thread):
             if event:
                 event.sent_status = 2  # FAILED
                 db.commit()
-                logger.warning(f"[ACK] ❌ Event DB#{event.id} (UID: {ack_uid}) marked as FAILED by {client_addr}. Will be processed by cleanup.")
+                
+                # --- AUTO-DIAGNOSTIC: Why did the VMS likely reject this? ---
+                reasons = []
+                if not event.event_action: reasons.append("Empty 'event_action'")
+                if not event.event_msg: reasons.append("Empty 'event_msg'")
+                
+                # Check image existence for more precise diagnosis
+                has_image = event.image_path and os.path.exists(event.image_path)
+                image_size = os.path.getsize(event.image_path) if has_image else 0
+                
+                # Final check: Was it zero even after our fallback logic?
+                effective_clip_size = event.clip_size if (event.clip_size and event.clip_size > 0) else image_size
+                if effective_clip_size <= 0:
+                    reasons.append(f"Invalid clip_size (DB: {event.clip_size}, Img: {image_size})")
+                
+                if event.is_corrupted: reasons.append("Flagged as CORRUPTED by receiver")
+                if not has_image: reasons.append("Image file missing on disk")
+                
+                diag_msg = " | ".join(reasons) if reasons else "Data structure looks valid (likely VMS internal rule rejection)"
+                
+                logger.warning(f"[ACK] ❌ Event DB#{event.id} (UID: {ack_uid}) REJECTED by {client_addr}. Diagnosis: {diag_msg}")
             else:
                 logger.debug(f"[ACK-FAIL] UID {ack_uid} not found in DB. From {client_addr}")
 
